@@ -9,6 +9,10 @@ import struct
 HIDE_FP32 = False
 HIDE_BF16 = False
 HIDE_FP16 = False
+HIDE_E8M0 = False
+HIDE_E4M3 = False
+HIDE_E5M2 = False
+HIDE_INT8 = False
 
 def on_close():
     print("Closing application")
@@ -101,6 +105,36 @@ def simulate_fp_values(bits_mantissa, bits_exponent, my_range):
         k_v[x] = value
     return k_v
 
+def simulate_e8m0_values(my_range):
+    """
+    Simulate the e8m0 format: unsigned exponent-only representation.
+    E8M0 represents powers of 2 from 2^-127 to 2^127 (codes 0-254).
+    For each input value x, find the nearest representable e8m0 value.
+    """
+    bias = 127
+    min_value = 2 ** (-bias)  # 2^-127, code 0
+    max_value = 2 ** (254 - bias)  # 2^127, code 254
+    k_v = {}
+    
+    for x in my_range:
+        # unsure of behavior for out of bounds casts, let's just exclude them
+        if x <= 0 or x < min_value or x > max_value:
+            continue
+            
+        # this may not be accurate to how GPUs cast, just a guess
+        exponent = round(math.log2(x))
+        
+        # Clamp exponent to valid e8m0 range [-127, 127]
+        if exponent < -bias:
+            exponent = -bias
+        elif exponent > 254 - bias:
+            exponent = 254 - bias
+
+        value = 2 ** exponent
+        k_v[x] = np.float64(value)
+    
+    return k_v
+
 def simulate_int_values(bits, my_range):
     k_v = {}
     max_range = np.power(2, bits - 1, dtype=np.float64)-1
@@ -115,14 +149,49 @@ def simulate_int_values(bits, my_range):
 
     return k_v
 
-def update_graph(toggle_fp32:bool=False, toggle_fp16:bool=False, toggle_bf16:bool=False):
-    global fig, ax, canvas, HIDE_FP32, HIDE_FP16, HIDE_BF16
+def update_graph(toggle_fp32:bool=False,
+                 toggle_fp16:bool=False,
+                 toggle_bf16:bool=False,
+                 toggle_e4m3:bool=False,
+                 toggle_e5m2:bool=False,
+                 toggle_e8m0:bool=False,
+                 toggle_int8:bool=False):
+    global fig, ax, canvas, HIDE_FP32, HIDE_FP16, HIDE_BF16, HIDE_E4M3, HIDE_E5M2, HIDE_E8M0, HIDE_INT8
     HIDE_BF16 = not HIDE_BF16 if toggle_bf16 else HIDE_BF16
     HIDE_FP16 = not HIDE_FP16 if toggle_fp16 else HIDE_FP16
     HIDE_FP32 = not HIDE_FP32 if toggle_fp32 else HIDE_FP32
+    HIDE_E4M3 = not HIDE_E4M3 if toggle_e4m3 else HIDE_E4M3
+    HIDE_E5M2 = not HIDE_E5M2 if toggle_e5m2 else HIDE_E5M2
+    HIDE_E8M0 = not HIDE_E8M0 if toggle_e8m0 else HIDE_E8M0
+    HIDE_INT8 = not HIDE_INT8 if toggle_int8 else HIDE_INT8
     
-    min_range = np.float64(min_range_entry.get())
-    max_range = np.float64(max_range_entry.get())
+    try:
+        min_range = np.float64(min_range_entry.get())
+        max_range = np.float64(max_range_entry.get())
+    except Exception:
+        min_range = np.float64(-np.e)
+        max_range = np.float64(np.e)
+
+    half_span = (max_range - min_range) / 2.0
+
+    try:
+        new_center = np.float64(center_entry.get())
+        min_range = new_center - half_span
+        max_range = new_center + half_span
+    except Exception:
+        new_center = (min_range + max_range) / 2.0
+
+    # Update entry widgets to reflect any changes
+    min_range_entry.delete(0, tk.END)
+    min_range_entry.insert(0, str(min_range))
+    max_range_entry.delete(0, tk.END)
+    max_range_entry.insert(0, str(max_range))
+    center_entry.delete(0, tk.END)
+    center_entry.insert(0, str(new_center))
+
+    min_range = np.float64(min_range)
+    max_range = np.float64(max_range)
+
     max_window_datapoints = 4096 # defines max visual precision along real number line, "enough for a 4K monitor"
     window_range = create_range(min_range, max_range, max_window_datapoints)
 
@@ -131,11 +200,11 @@ def update_graph(toggle_fp32:bool=False, toggle_fp16:bool=False, toggle_bf16:boo
     ax.set_ylim(min_range, max_range)
 
     values_fp32 = convert_range_to_dict(window_range, x_in_fp32) # FP32: 23 mantissa bits, 8 exponent bits
-    #values_fp16 = get_values_for_range(my_range, x_in_fp16, 'fp16') # FP16: 10 mantissa bits, 5 exponent bits
     values_fp16 = simulate_fp_values(10, 5, window_range) # 10 mantissa bits, 5 exponent bits
-    values_bf16 = simulate_fp_values(7, 8, window_range) # 7 mantissa bits, 8 exponent bits
+    values_bf16 = simulate_fp_values(7, 8, window_range) # 7 mantissa bits, 8 exponent bits, same exp as fp32
     values_e4m3 = simulate_fp_values(4, 3, window_range) # 4 mantissa bits, 3 exponent bits
     values_e5m2 = simulate_fp_values(5, 2, window_range) # 5 mantissa bits, 2 exponent bits
+    values_e8m0 = simulate_e8m0_values(window_range)
     values_int8 = simulate_int_values(8, window_range)
     # TODO: add more formats here
 
@@ -144,9 +213,11 @@ def update_graph(toggle_fp32:bool=False, toggle_fp16:bool=False, toggle_bf16:boo
     ax.scatter(list(values_fp32.keys()), list(values_fp32.values()), label='fp32', color='blue', s=xy_point_size, alpha=0.2, marker='^') if not HIDE_FP32 else None
     ax.scatter(list(values_fp16.keys()), list(values_fp16.values()), label='fp16', color='red', s=xy_point_size, alpha=0.2, marker='*') if not HIDE_FP16 else None
     ax.scatter(list(values_bf16.keys()), list(values_bf16.values()), label='bf16', color='green', s=xy_point_size, alpha=0.2, marker='d') if not HIDE_BF16 else None
-    ax.scatter(list(values_e4m3.keys()), list(values_e4m3.values()), label='fp8 e4m3', color='purple', s=xy_point_size, alpha=0.2, marker='>')
-    ax.scatter(list(values_e5m2.keys()), list(values_e5m2.values()), label='fp8 e5m2', color='orange', s=xy_point_size, alpha=0.2, marker='<')
-    ax.scatter(list(values_int8.keys()), list(values_int8.values()), label='int8', color='black', s=xy_point_size, alpha=0.2, marker='o')
+    ax.scatter(list(values_e4m3.keys()), list(values_e4m3.values()), label='fp8 e4m3', color='purple', s=xy_point_size, alpha=0.2, marker='>') if not HIDE_E4M3 else None
+    ax.scatter(list(values_e5m2.keys()), list(values_e5m2.values()), label='fp8 e5m2', color='orange', s=xy_point_size, alpha=0.2, marker='<') if not HIDE_E5M2 else None
+    ax.scatter(list(values_e8m0.keys()), list(values_e8m0.values()), label='fp8 e8m0', color='brown', s=xy_point_size, alpha=0.2, marker='<') if not HIDE_E8M0 else None
+    print()
+    ax.scatter(list(values_int8.keys()), list(values_int8.values()), label='int8', color='black', s=xy_point_size, alpha=0.2, marker='o') if not HIDE_INT8 else None
 
     legend_size = 10
     # hack to force the legend to display a larger marker size than the scatter
@@ -156,6 +227,7 @@ def update_graph(toggle_fp32:bool=False, toggle_fp16:bool=False, toggle_bf16:boo
         mlines.Line2D([], [], color='green', marker='d', linestyle='None', markersize=legend_size, label='bf16'),
         mlines.Line2D([], [], color='purple', marker='>', linestyle='None', markersize=legend_size, label='fp8 e4m3'),
         mlines.Line2D([], [], color='orange', marker='<', linestyle='None', markersize=legend_size, label='fp8 e5m2'),
+        mlines.Line2D([], [], color='brown', marker='s', linestyle='None', markersize=legend_size, label='fp8 e8m0'),
         mlines.Line2D([], [], color='black', marker='o', linestyle='None', markersize=legend_size, label='int8')
     ]
 
@@ -242,9 +314,9 @@ if __name__ == "__main__":
 
     center_1e4_btn = tk.Button(master=entry_frame, text="center on 1e5", command=lambda:recenter(1e5, 5e4))
     center_1e4_btn.grid(row=6, column=0)
-
+    
     center_btn = tk.Button(master=entry_frame, text="center on 0.0", command=lambda:recenter(0.0, 0.5))
-    center_btn.grid(row=6, column=1)
+    center_btn.grid(row=7, column=0)
 
     toggle_fp32_btn = tk.Button(master=entry_frame, text="Toggle FP32", command=lambda:update_graph(toggle_fp32=True))
     toggle_fp32_btn.grid(row=4, column=4)
@@ -254,6 +326,26 @@ if __name__ == "__main__":
 
     toggle_fp16_btn = tk.Button(master=entry_frame, text="Toggle BF16", command=lambda:update_graph(toggle_bf16=True))
     toggle_fp16_btn.grid(row=6, column=4)
+
+    toggle_e4m3_btn = tk.Button(master=entry_frame,
+                                text="Toggle e4m3",
+                                command=lambda:update_graph(toggle_e4m3=True))
+    toggle_e4m3_btn.grid(row=7, column=4)
+
+    toggle_e5m2_btn = tk.Button(master=entry_frame,
+                                text="Toggle e5m2",
+                                command=lambda:update_graph(toggle_e5m2=True))
+    toggle_e5m2_btn.grid(row=8, column=4)
+
+    toggle_e8m0_btn = tk.Button(master=entry_frame,
+                                text="Toggle e8m0",
+                                command=lambda:update_graph(toggle_e8m0=True))
+    toggle_e8m0_btn.grid(row=9, column=4)
+
+    toggle_int8_btn = tk.Button(master=entry_frame,
+                                text="Toggle int8",
+                                command=lambda:update_graph(toggle_int8=True))
+    toggle_int8_btn.grid(row=10, column=4)
 
     update_graph()
 
